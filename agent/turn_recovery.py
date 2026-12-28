@@ -22,6 +22,7 @@ from agent.compaction.conversation_compression import COMPRESSION_RETRY_CONTEXT_
 from agent.audio_eviction_policy import recover_audio_too_large
 from agent.image_replay import recover_replay_too_large
 from agent.native_video import recover_video_refused
+from agent.anthropic_credentials import is_native_anthropic_host
 from agent.credential_auth_recovery import key_was_judged, refresh_after_401
 from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
@@ -1264,6 +1265,15 @@ _STREAM_DROP_MARKERS = (
 )
 
 
+def _retry_reset_seconds(agent: Any, api_error: Exception, classified: Any, base_url: Any) -> Optional[float]:
+    """Match the limit line even when Claude's plan resets later than Retry-After."""
+    reset_at = classified.error_context.get("reset_at")
+    if (classified.reason == FailoverReason.rate_limit and getattr(agent, "api_mode", None) == "anthropic_messages"
+            and is_native_anthropic_host(base_url)):
+        reset_at = limit_reset_epoch(agent, api_error) or reset_at
+    return reset_at - time.time() if reset_at else None
+
+
 def max_retries_exhausted_result(
     agent: Any, api_error: Exception, classified: Any, *, attempts: int, is_rate_limited: bool,
     error_msg: str, api_kwargs: Any, api_messages: Any, messages: list[dict[str, Any]],
@@ -1360,10 +1370,9 @@ def max_retries_exhausted_result(
     else:
         # Every surface reads final_response (the 💡 lines above are CLI-only), so the chat
         # text carries the plain what-happened + next step itself.
-        _reset_at = classified.error_context.get("reset_at")
         _final_response = exhausted_copy(
             classified.reason.value, label=provider_label_for(provider), attempts=attempts, error=api_error,
-            summary=_final_summary, reset_seconds=_reset_at - time.time() if _reset_at else None,
+            summary=_final_summary, reset_seconds=_retry_reset_seconds(agent, api_error, classified, base_url),
         )
         if _welcome_hint:
             _final_response = _welcome_tier_guidance(classified, model=model, in_chat=True)
@@ -1575,9 +1584,8 @@ def free_tier_cooldown_ends_turn(agent: Any, api_error: Exception, base_url: Any
     """True when an attended session on the free model meets a cooldown longer than a person
     sits through. The free tier's pause is service-wide: a 600 s retry met a second 429 while its
     1069 s window ran, so the caller ends the attempt cycle now (fallback, or the reset time and
-    the sign-in / model doors). Every other provider, and every unattended run (cron, messaging,
-    ``hermes chat -q``), waits out its ``Retry-After``: a paid bucket reopens on time, and
-    ``fallback.min_switch_reset_seconds`` relies on that wait."""
+    the sign-in / model doors). Unattended runs keep waiting. The separate Claude subscription
+    cutoff uses the plan's reset rather than just the request's ``Retry-After``."""
     from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S, provider_retry_after_seconds
     from agent.session_source import is_attended
     from hermes_cli.anon_auth import on_free_model
