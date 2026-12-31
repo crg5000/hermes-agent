@@ -295,11 +295,40 @@ _TOLD_ONCE = {
 }
 
 
+def is_auto_update_notice(message: str, name: str) -> bool:
+    """Whether a kept notice is one of this cadence's auto-apply lines about the plugin *name* (all
+    three differ only in their trailing detail, so the part before it identifies the plugin)."""
+    for template in _TOLD_ONCE.values():
+        head = template.format(name=name, detail="").removesuffix(" ()")
+        if message == head or message.startswith(head + " ("):
+            return True
+    return False
+
+
+def clear_update_notices(name: str) -> None:
+    """The update for *name* landed (or it is already at its target): drop the kept auto-update notices
+    about it, so the next turn does not send the user back to the command that just ran. Never raises;
+    notices about every other plugin stay kept."""
+    from hermes_cli.left_core_migration import withdraw_kept_notices
+
+    withdraw_kept_notices(lambda message: is_auto_update_notice(message, name))
+
+
 def _clip(detail: str, limit: int = 200) -> str:
     return detail if len(detail) <= limit else detail[: limit - 1] + "…"
 
 
-def _report_auto_apply(outcomes: list[dict], log) -> None:
+def _review_still_applies(outcome: dict, installs: dict) -> bool:
+    """Whether *outcome*'s kept line still describes the install: the plugin is recorded at the revision the
+    check compared. A concurrent update (another surface while this batch updated a different plugin) or a
+    removal makes the line stale — the update path withdraws the old notice, and a new one must not follow."""
+    if outcome.get("status") not in ("needs_review", "needs_hermes"):
+        return True
+    record = installs.get(outcome["name"])
+    return isinstance(record, dict) and str(record.get("revision") or "") == str(outcome.get("current") or "")
+
+
+def _report_auto_apply(outcomes: list[dict], log, *, plugins_dir: Path | None = None) -> None:
     """Tell the user, once, on the next turn someone sees (CLI, TUI, Desktop or chat): the gateway's log
     is the only other trace of an unattended update. Never raises."""
     import json
@@ -313,10 +342,13 @@ def _report_auto_apply(outcomes: list[dict], log) -> None:
         except (OSError, ValueError):
             told = {}
         told = told if isinstance(told, dict) else {}
+        installs = snapshot_installs(plugins_dir) if plugins_dir else {}
         from hermes_cli.left_core_migration import keep_startup_notice
 
         kept = set()
         for outcome, line in _notice_lines(outcomes, told):
+            if outcome is not None and not _review_still_applies(outcome, installs):
+                continue
             if keep_startup_notice(line) and outcome is not None:
                 kept.add(outcome["name"])
         for o in outcomes:  # a review whose notice could not be queued is not marked told: next pass retries
@@ -387,7 +419,8 @@ def _run_check_locked(
     # widened plugin, new dependencies or a too-new requires_hermes without a terminal. Pinned/manual/
     # drift/pip are never auto-applied (their update_available is False/None or their class excludes it).
     if apply_updates_fn and updates and auto_apply_enabled(config_get):
-        _report_auto_apply(_auto_apply(updates, checked_installs, apply_updates_fn, log, plugins_dir), log)
+        _report_auto_apply(_auto_apply(updates, checked_installs, apply_updates_fn, log, plugins_dir), log,
+                           plugins_dir=plugins_dir)
 
     # stamp the marker AFTER a completed run (even a failed one — a
     # failing check retrying every tick would hammer the network)

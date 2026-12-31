@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,52 @@ def _claim_notices(home: Path, *, shared: bool = False) -> list[str]:
         except ValueError:  # a line from outside Hermes: skip it only
             continue
     return messages
+
+
+def withdraw_kept_notices(match: Callable[[str], bool], *, home: Path | None = None) -> int:
+    """Drop every notice kept for *home* that *match* selects, returning how many were withdrawn.
+
+    The rewrite happens under the notice lock (the same one appends and claims take), so a claimant
+    never reads a half-written file and an append never lands in a file that is then replaced
+    whole. Only a JSON string *match* selects is withdrawn; another line, or one from outside Hermes
+    (not UTF-8, not JSON, or not a JSON string), stays exactly as it was. No notice file is a no-op;
+    the file is removed when nothing is left.
+    """
+    import json
+
+    from utils import atomic_write_text
+
+    if home is None:
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+    home = Path(home)
+    if not _notice_file(home).exists():  # the common case: no lock taken
+        return 0
+    try:
+        with _notices_locked(home) as path:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+            kept: list[str] = []
+            withdrawn = 0
+            for line in lines:
+                try:
+                    message = json.loads(line)
+                except ValueError:  # a line from outside Hermes: keep it untouched
+                    kept.append(line)
+                    continue
+                if not isinstance(message, str) or not match(message):
+                    kept.append(line)
+                    continue
+                withdrawn += 1
+            if not withdrawn:
+                return 0
+            if kept:
+                atomic_write_text(path, "\n".join(kept) + "\n")
+            else:
+                path.unlink()
+    except (OSError, UnicodeDecodeError) as exc:  # unwritable/corrupt home or lock timeout: notices stay
+        logger.debug("left-core notices not withdrawn for %s: %s", home, exc)
+        return 0
+    return withdrawn
 
 
 def claim_kept_notices(*, shared: bool = False) -> list[str]:
